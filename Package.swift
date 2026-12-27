@@ -21,11 +21,12 @@ let package = Package(
         .package(url: "https://source.skip.tools/skip-ui.git", from: "1.0.0"),
         // Superwall iOS SDK (SwiftPM product `SuperwallKit`), used on iOS and
         // native macOS. 4.19.0 is the first release with AppKit support
-        // (macOS 12+); earlier 4.x imports UIKit unconditionally. The wrapper
+        // (macOS 12+); 4.19.2 adds refused-tracking detection for install
+        // attribution. The wrapper
         // still gates its use behind `#if canImport(SuperwallKit)`.
         // Android pulls the `com.superwall.sdk:superwall-android` Maven artifact
         // via Sources/SkipSuperwall/Skip/skip.yml.
-        .package(url: "https://github.com/superwall/Superwall-iOS.git", from: "4.19.0"),
+        .package(url: "https://github.com/superwall/Superwall-iOS.git", from: "4.19.2"),
     ],
     targets: [
         .target(name: "SkipSuperwall", dependencies: [
