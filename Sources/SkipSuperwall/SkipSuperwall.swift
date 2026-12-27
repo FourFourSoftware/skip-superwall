@@ -14,6 +14,12 @@ import com.superwall.sdk.misc.ActivityProvider
 // register/identify/setUserAttributes are top-level extension functions, so
 // each is imported by name.
 import com.superwall.sdk.paywall.presentation.register
+import com.superwall.sdk.paywall.presentation.dismiss
+import com.superwall.sdk.paywall.presentation.PaywallPresentationHandler
+import com.superwall.sdk.paywall.presentation.CustomCallback
+import com.superwall.sdk.paywall.presentation.CustomCallbackResult
+import com.superwall.sdk.paywall.presentation.CustomCallbackResultStatus
+import com.superwall.sdk.paywall.presentation.`internal`.state.PaywallResult
 import com.superwall.sdk.identity.identify
 import com.superwall.sdk.identity.setUserAttributes
 import com.superwall.sdk.analytics.superwall.SuperwallEvent
@@ -168,6 +174,54 @@ final class SkipSuperwallPurchaseController: PurchaseController {
 }
 #endif
 
+// MARK: - Presentation events
+
+/// What happened to a placement registered with
+/// ``SuperwallManager/register(placement:params:onEvent:feature:)``.
+///
+/// ``presented`` is followed by exactly one of ``purchased``, ``restored`` and
+/// ``declined``. ``skipped`` (no campaign, no matching audience, holdout) and
+/// ``failed`` arrive instead when no paywall was shown.
+public enum SuperwallPresentationEvent: Int, Sendable {
+    case presented = 0
+    case purchased = 1
+    case restored = 2
+    case declined = 3
+    case skipped = 4
+    case failed = 5
+}
+
+/// Holds the handler registered via
+/// ``SuperwallManager/setCustomActionHandler(_:)`` for the SDK delegate
+/// installed by ``SuperwallManager/configure(apiKey:)``.
+// SKIP @nobridge
+final class SuperwallCustomActionHandler: @unchecked Sendable {
+    static let shared = SuperwallCustomActionHandler()
+
+    private init() {}
+
+    var onAction: ((String) -> Void)?
+}
+
+/// Holds the handler registered via
+/// ``SuperwallManager/setCallbackHandler(_:)``.
+// SKIP @nobridge
+final class SuperwallCallbackHandler: @unchecked Sendable {
+    static let shared = SuperwallCallbackHandler()
+
+    /// The key a callback's answer travels under.
+    static let answerKey = "json"
+
+    private init() {}
+
+    var onRequest: ((String, [String: String]) async -> String?)?
+
+    func answer(_ name: String, _ variables: [String: String]) async -> String? {
+        guard let onRequest else { return nil }
+        return await onRequest(name, variables)
+    }
+}
+
 // MARK: - Install attribution
 
 /// Holds the handler registered via
@@ -184,7 +238,12 @@ final class SuperwallAttributionHandler: @unchecked Sendable {
 
 #if !SKIP
 #if canImport(SuperwallKit)
-final class AttributionDelegate: SuperwallDelegate {
+final class EventDelegate: SuperwallDelegate {
+    @MainActor
+    func handleCustomPaywallAction(withName name: String) {
+        SuperwallCustomActionHandler.shared.onAction?(name)
+    }
+
     @MainActor
     func handleSuperwallEvent(withInfo eventInfo: SuperwallEventInfo) {
         guard case .attributionMatch(let info) = eventInfo.event else { return }
@@ -203,7 +262,12 @@ final class AttributionDelegate: SuperwallDelegate {
 /// `// SKIP @nobridge`: the signature mentions Superwall Android types that
 /// skip-fuse can't bridge; Android-internal only.
 // SKIP @nobridge
-final class SkipSuperwallAttributionDelegate: SuperwallDelegate {
+final class SkipSuperwallEventDelegate: SuperwallDelegate {
+    public override func handleCustomPaywallAction(withName: String) {
+        guard let onAction = SuperwallCustomActionHandler.shared.onAction else { return }
+        onAction(withName)
+    }
+
     public override func handleSuperwallEvent(eventInfo: SuperwallEventInfo) {
         guard let event = eventInfo.event as? SuperwallEvent.AttributionMatch else { return }
         let info = event.info
@@ -294,7 +358,7 @@ public struct SuperwallManager: @unchecked Sendable {
         } else {
             Superwall.configure(apiKey: apiKey)
         }
-        Superwall.shared.delegate = AttributionDelegate()
+        Superwall.shared.delegate = EventDelegate()
         #endif
         #else
         // Android `configure` needs an `Application` and an activity provider (see
@@ -305,7 +369,7 @@ public struct SuperwallManager: @unchecked Sendable {
             ? SkipSuperwallPurchaseController()
             : nil
         Superwall.configure(application, apiKey, purchaseController, nil, SkipSuperwallActivityProvider())
-        Superwall.instance.delegate = SkipSuperwallAttributionDelegate()
+        Superwall.instance.delegate = SkipSuperwallEventDelegate()
         #endif
     }
 
@@ -404,6 +468,104 @@ public struct SuperwallManager: @unchecked Sendable {
         #endif
     }
 
+    /// Register a placement and hear what became of it, for flows that need to
+    /// know when the paywall closed or that none was shown.
+    ///
+    /// While unconfigured, `onEvent` gets ``SuperwallPresentationEvent/failed``
+    /// and `feature` does not run.
+    @MainActor
+    public func register(placement: String,
+                         params: [String: String]? = nil,
+                         onEvent: @escaping (SuperwallPresentationEvent) -> Void,
+                         feature: @escaping () -> Void) {
+        guard isConfigured else {
+            logger.warning("register(\(placement)) skipped — Superwall is not configured")
+            onEvent(SuperwallPresentationEvent.failed)
+            return
+        }
+        #if !SKIP
+        #if canImport(SuperwallKit)
+        let handler = PaywallPresentationHandler()
+        handler.onPresent { _ in onEvent(.presented) }
+        handler.onDismiss { _, result in
+            switch result {
+            case .purchased: onEvent(.purchased)
+            case .restored: onEvent(.restored)
+            case .declined: onEvent(.declined)
+            }
+        }
+        handler.onSkip { _ in onEvent(.skipped) }
+        handler.onError { _ in onEvent(.failed) }
+        handler.onCustomCallback { callback in
+            let variables = (callback.variables ?? [:]).mapValues { String(describing: $0) }
+            guard let answer = await SuperwallCallbackHandler.shared.answer(callback.name, variables) else {
+                return .failure()
+            }
+            return .success(data: [SuperwallCallbackHandler.answerKey: answer])
+        }
+        let anyParams: [String: Any]? = params
+        Superwall.shared.register(placement: placement, params: anyParams, handler: handler, feature: feature)
+        #endif
+        #else
+        let handler = PaywallPresentationHandler()
+        handler.onPresent { _ in onEvent(SuperwallPresentationEvent.presented) }
+        handler.onDismiss { _, result in
+            if result is PaywallResult.Purchased {
+                onEvent(SuperwallPresentationEvent.purchased)
+            } else if result is PaywallResult.Restored {
+                onEvent(SuperwallPresentationEvent.restored)
+            } else {
+                onEvent(SuperwallPresentationEvent.declined)
+            }
+        }
+        handler.onSkip { _ in onEvent(SuperwallPresentationEvent.skipped) }
+        handler.onError { _ in onEvent(SuperwallPresentationEvent.failed) }
+        handler.onCustomCallback { callback in
+            var variables: [String: String] = [:]
+            if let sent = callback.variables {
+                for entry in sent.entries {
+                    variables[entry.key] = entry.value.toString()
+                }
+            }
+            let answer = await SuperwallCallbackHandler.shared.answer(callback.name, variables)
+            if let answer {
+                let data: [String: String] = [SuperwallCallbackHandler.answerKey: answer]
+                return CustomCallbackResult(CustomCallbackResultStatus.SUCCESS, data.kotlin() as Map<String, Any>)
+            }
+            return CustomCallbackResult(CustomCallbackResultStatus.FAILURE, nil)
+        }
+        Superwall.instance.register(placement: placement, params: params?.kotlin() as? Map<String, Any>, handler: handler, feature: feature)
+        #endif
+    }
+
+    /// Dismiss the paywall on screen, if any.
+    @MainActor
+    public func dismiss() async {
+        guard isConfigured else { return }
+        #if !SKIP
+        #if canImport(SuperwallKit)
+        await Superwall.shared.dismiss()
+        #endif
+        #else
+        Superwall.instance.dismiss()
+        #endif
+    }
+
+    /// Register a handler for custom actions sent by a paywall
+    /// (`customAction(name)`). May be called on any thread.
+    public func setCustomActionHandler(_ handler: @escaping (String) -> Void) {
+        SuperwallCustomActionHandler.shared.onAction = handler
+    }
+
+    /// Answer a paywall's `requestCallback(name, variables)`, for placements
+    /// registered with ``register(placement:params:onEvent:feature:)``.
+    ///
+    /// The text returned reaches the paywall as `data.json`; `nil` fails the
+    /// request. May be called on any thread.
+    public func setCallbackHandler(_ handler: @escaping (String, [String: String]) async -> String?) {
+        SuperwallCallbackHandler.shared.onRequest = handler
+    }
+
     /// Alias the current anonymous Superwall ID with your own user ID so the
     /// user's assigned paywalls and attributes follow them across devices.
     /// Call as soon as you have a stable user identity (e.g. after sign-in).
@@ -444,17 +606,23 @@ public struct SuperwallManager: @unchecked Sendable {
     ///
     /// Superwall keeps these across ``identify(userID:)`` and ``reset()``.
     public var acquisitionAttributes: [String: String] {
+        userAttributes(withPrefix: "acquisition_")
+    }
+
+    /// The current user's attributes whose key starts with `prefix`, as text,
+    /// including the ones a paywall saved. Empty while unconfigured.
+    public func userAttributes(withPrefix prefix: String) -> [String: String] {
         guard isConfigured else { return [:] }
         var result: [String: String] = [:]
         #if !SKIP
         #if canImport(SuperwallKit)
-        for (key, value) in Superwall.shared.userAttributes where key.hasPrefix("acquisition_") {
+        for (key, value) in Superwall.shared.userAttributes where key.hasPrefix(prefix) {
             result[key] = String(describing: value)
         }
         #endif
         #else
         for entry in Superwall.instance.userAttributes.entries {
-            if entry.key.startsWith("acquisition_") {
+            if entry.key.startsWith(prefix) {
                 result[entry.key] = entry.value.toString()
             }
         }

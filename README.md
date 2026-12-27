@@ -30,6 +30,10 @@ SuperwallManager.shared.identify(userID:)                      // after sign-in
 SuperwallManager.shared.setUserAttributes(_:)
 SuperwallManager.shared.register(placement:params:feature:)    // @MainActor
 SuperwallManager.shared.setAttributionMatchHandler(_:)         // before configure
+SuperwallManager.shared.register(placement: "onboarding", onEvent: { event in }, feature: {}) // presented / declined / skipped…
+SuperwallManager.shared.setCustomActionHandler { name in }     // a paywall's customAction(name)
+SuperwallManager.shared.setCallbackHandler { name, variables in nil } // answers a paywall's requestCallback, as JSON text
+SuperwallManager.shared.userAttributes(withPrefix: "onboarding_") // attributes, including a paywall's
 SuperwallManager.shared.acquisitionAttributes                  // `acquisition_*` attributes
 SuperwallManager.shared.reset()                                // on sign-out
 ```

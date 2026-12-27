@@ -30,6 +30,30 @@ final class SkipSuperwallTests: XCTestCase {
         XCTAssertFalse(manager.isConfigured)
     }
 
+    @MainActor
+    func testUnconfiguredRegisterWithEventsReportsFailure() {
+        var events: [SuperwallPresentationEvent] = []
+        var featureRan = false
+        SuperwallManager.shared.register(
+            placement: "test_placement",
+            onEvent: { events.append($0) },
+            feature: { featureRan = true }
+        )
+        XCTAssertEqual(events, [SuperwallPresentationEvent.failed])
+        XCTAssertFalse(featureRan)
+        XCTAssertTrue(SuperwallManager.shared.userAttributes(withPrefix: "").isEmpty)
+    }
+
+    func testCallbackHandlerAnswersWithNameAndVariables() async {
+        let unanswered = await SuperwallCallbackHandler.shared.answer("styles", [:])
+        XCTAssertNil(unanswered)
+        SuperwallManager.shared.setCallbackHandler { name, variables in
+            name == "styles" ? variables["genres"] : nil
+        }
+        let answer = await SuperwallCallbackHandler.shared.answer("styles", ["genres": "Gospel"])
+        XCTAssertEqual(answer, "Gospel")
+    }
+
     /// The raw values are a documented contract: handlers may round-trip the
     /// outcome across the bridge as an integer, and both platform adapters map
     /// from these cases.
