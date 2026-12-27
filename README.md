@@ -29,6 +29,8 @@ SuperwallManager.shared.configure(apiKey:)                     // once, at launc
 SuperwallManager.shared.identify(userID:)                      // after sign-in
 SuperwallManager.shared.setUserAttributes(_:)
 SuperwallManager.shared.register(placement:params:feature:)    // @MainActor
+SuperwallManager.shared.setAttributionMatchHandler(_:)         // before configure
+SuperwallManager.shared.acquisitionAttributes                  // `acquisition_*` attributes
 SuperwallManager.shared.reset()                                // on sign-out
 ```
 
@@ -57,15 +59,24 @@ declare Superwall's paywall activity (per the Superwall Android quickstart):
     android:configChanges="orientation|screenSize|keyboardHidden" />
 ```
 
+`superwall-android` 2.8+ brings in Play Billing 9. If another billing SDK in the
+app isn't on 9 yet (e.g. RevenueCat 9.x), force 8.3.0 in the app module:
+
+```kotlin
+configurations.all {
+    resolutionStrategy.force("com.android.billingclient:billing:8.3.0")
+}
+```
+
 ## Verified
 
 Confirmed against real iOS (Xcode) and Android (Gradle) builds:
 
 - The SuperwallKit SPM product (`SuperwallKit`, `Package.swift`,
-  `from: 4.19.0`, the first release with native macOS support). `swift build`
+  `from: 4.19.2`). `swift build`
   on a macOS host compiles the wrapper against the real SuperwallKit instead
   of the no-op fallback.
 - The Superwall Android Maven artifact (`Skip/skip.yml`,
-  `com.superwall.sdk:superwall-android:2.7.20`) — the `com.superwall.sdk.Superwall`
+  `com.superwall.sdk:superwall-android:2.12.0`) — the `com.superwall.sdk.Superwall`
   symbols match (`configure`, `instance.register`, `identify`,
   `setUserAttributes`, `reset`).

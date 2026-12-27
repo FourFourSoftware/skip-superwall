@@ -16,8 +16,11 @@ import com.superwall.sdk.misc.ActivityProvider
 import com.superwall.sdk.paywall.presentation.register
 import com.superwall.sdk.identity.identify
 import com.superwall.sdk.identity.setUserAttributes
+import com.superwall.sdk.analytics.superwall.SuperwallEvent
+import com.superwall.sdk.analytics.superwall.SuperwallEventInfo
 import com.superwall.sdk.delegate.PurchaseResult
 import com.superwall.sdk.delegate.RestorationResult
+import com.superwall.sdk.delegate.SuperwallDelegate
 import com.superwall.sdk.delegate.subscription_controller.PurchaseController
 import com.superwall.sdk.models.entitlements.Entitlement
 import com.superwall.sdk.models.entitlements.SubscriptionStatus
@@ -165,6 +168,57 @@ final class SkipSuperwallPurchaseController: PurchaseController {
 }
 #endif
 
+// MARK: - Install attribution
+
+/// Holds the handler registered via
+/// ``SuperwallManager/setAttributionMatchHandler(_:)`` for the SDK delegate
+/// installed by ``SuperwallManager/configure(apiKey:)``.
+// SKIP @nobridge
+final class SuperwallAttributionHandler: @unchecked Sendable {
+    static let shared = SuperwallAttributionHandler()
+
+    private init() {}
+
+    var onMatch: (([String: String]) -> Void)?
+}
+
+#if !SKIP
+#if canImport(SuperwallKit)
+final class AttributionDelegate: SuperwallDelegate {
+    @MainActor
+    func handleSuperwallEvent(withInfo eventInfo: SuperwallEventInfo) {
+        guard case .attributionMatch(let info) = eventInfo.event else { return }
+        var match: [String: String] = [
+            "provider": info.provider.rawValue,
+            "matched": info.matched ? "true" : "false",
+        ]
+        match["source"] = info.source
+        match["confidence"] = info.confidence?.rawValue
+        match["reason"] = info.reason
+        SuperwallAttributionHandler.shared.onMatch?(match)
+    }
+}
+#endif
+#else
+/// `// SKIP @nobridge`: the signature mentions Superwall Android types that
+/// skip-fuse can't bridge; Android-internal only.
+// SKIP @nobridge
+final class SkipSuperwallAttributionDelegate: SuperwallDelegate {
+    public override func handleSuperwallEvent(eventInfo: SuperwallEventInfo) {
+        guard let event = eventInfo.event as? SuperwallEvent.AttributionMatch else { return }
+        let info = event.info
+        var match: [String: String] = [
+            "provider": info.provider.rawName,
+            "matched": info.matched ? "true" : "false"
+        ]
+        if let source = info.source { match["source"] = source }
+        if let confidence = info.confidence { match["confidence"] = confidence.rawName }
+        if let reason = info.reason { match["reason"] = reason }
+        SuperwallAttributionHandler.shared.onMatch?(match)
+    }
+}
+#endif
+
 // MARK: - SuperwallManager
 
 /// Cross-platform wrapper around the native Superwall paywall SDKs.
@@ -240,6 +294,7 @@ public struct SuperwallManager: @unchecked Sendable {
         } else {
             Superwall.configure(apiKey: apiKey)
         }
+        Superwall.shared.delegate = AttributionDelegate()
         #endif
         #else
         // Android `configure` needs an `Application` and an activity provider (see
@@ -250,6 +305,7 @@ public struct SuperwallManager: @unchecked Sendable {
             ? SkipSuperwallPurchaseController()
             : nil
         Superwall.configure(application, apiKey, purchaseController, nil, SkipSuperwallActivityProvider())
+        Superwall.instance.delegate = SkipSuperwallAttributionDelegate()
         #endif
     }
 
@@ -380,6 +436,43 @@ public struct SuperwallManager: @unchecked Sendable {
         #else
         Superwall.instance.setUserAttributes(attributes.kotlin() as Map<String, Any>)
         #endif
+    }
+
+    /// The current user's install attribution: every `acquisition_*` user
+    /// attribute (network, campaign, custom ad link parameters…) as text.
+    /// Empty while unconfigured and for installs Superwall hasn't matched.
+    ///
+    /// Superwall keeps these across ``identify(userID:)`` and ``reset()``.
+    public var acquisitionAttributes: [String: String] {
+        guard isConfigured else { return [:] }
+        var result: [String: String] = [:]
+        #if !SKIP
+        #if canImport(SuperwallKit)
+        for (key, value) in Superwall.shared.userAttributes where key.hasPrefix("acquisition_") {
+            result[key] = String(describing: value)
+        }
+        #endif
+        #else
+        for entry in Superwall.instance.userAttributes.entries {
+            if entry.key.startsWith("acquisition_") {
+                result[entry.key] = entry.value.toString()
+            }
+        }
+        #endif
+        return result
+    }
+
+    /// Register a handler for Superwall's `attribution_match` event, which the
+    /// SDK sends once per install when the match request completes, matched or
+    /// not. Call before ``configure(apiKey:)`` so a fast match isn't missed.
+    ///
+    /// The payload has `provider` and `matched` (`"true"` / `"false"`), plus
+    /// `source`, `confidence` and `reason` when Superwall reports them.
+    ///
+    /// May be called on any thread. On Android ``acquisitionAttributes`` can
+    /// lag the event briefly, because the SDK merges attributes on a queue.
+    public func setAttributionMatchHandler(_ handler: @escaping ([String: String]) -> Void) {
+        SuperwallAttributionHandler.shared.onMatch = handler
     }
 
     /// Reset the on-device Superwall user (identity, attributes, assignments).

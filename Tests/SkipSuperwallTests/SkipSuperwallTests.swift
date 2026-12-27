@@ -25,6 +25,7 @@ final class SkipSuperwallTests: XCTestCase {
         manager.reset()
         var featureRan = false
         manager.register(placement: "test_placement") { featureRan = true }
+        XCTAssertTrue(manager.acquisitionAttributes.isEmpty)
         XCTAssertFalse(featureRan, "register must not grant entitlement while unconfigured")
         XCTAssertFalse(manager.isConfigured)
     }
